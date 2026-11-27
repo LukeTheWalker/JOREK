@@ -511,44 +511,78 @@ do i=1, n_local_elms !=== do elements
           ! --- For the BC's the magnetic field is assumed constant, and we do
           ! --- not take derivatives of psi into account. Vpar, T and U are the
           ! --- only variables that will be used for the linearisation
-          im_eq = merge(in, 1, use_pfafem)
-          if ( with_TiTe ) then
-            Ti0        = max(node_list%node(inode)%values(im_eq,1,var_Ti), T_min)
-            Ti0_b      = node_list%node(inode)%values(im_eq,iv_dir,var_Ti)    * element_size_0 
-
-            Te0        = max(node_list%node(inode)%values(im_eq,1,var_Te), T_min)
-            Te0_b      = node_list%node(inode)%values(im_eq,iv_dir,var_Te)    * element_size_0
-
-            T0   = Ti0 + Te0
-            T0_b = Ti0_b + Te0_b
-          else
-            T0        = max(node_list%node(inode)%values(im_eq,1,var_T), T_min)
-            T0_b      = node_list%node(inode)%values(im_eq,iv_dir,var_T)    * element_size_0
-
-            Ti0   = T0   / 2.d0
-            Ti0_b = T0_b / 2.d0
-            Te0   = T0   / 2.d0
-            Te0_b = T0_b / 2.d0
-          end if
-
-          Vpar0     = node_list%node(inode)%values(im_eq,1,var_vpar)
-          Vpar0_b   = node_list%node(inode)%values(im_eq,iv_dir,var_Vpar) * element_size_0 
-
-          u0_b      = node_list%node(inode)%values(im_eq,iv_dir,var_u)    * element_size_0 
-
-          if (n_order .ge. 5) then
-            if ( with_TiTe ) then
-              Ti0_bb    = node_list%node(inode)%values(im_eq,iv_dir+3,var_Ti)   * element_size_3 
-              Te0_bb    = node_list%node(inode)%values(im_eq,iv_dir+3,var_Te)   * element_size_3 
-              T0_bb     = Ti0_bb + Te0_bb
+          if (use_pfafem) then
+            if (with_TiTe) then
+              Ti0   = max(sum(node_list%node(inode)%values(1:n_tor,1,var_Ti)) / dble(n_tor), T_min)
+              Ti0_b = sum(node_list%node(inode)%values(1:n_tor,iv_dir,var_Ti)) / dble(n_tor) * element_size_0
+              Te0   = max(sum(node_list%node(inode)%values(1:n_tor,1,var_Te)) / dble(n_tor), T_min)
+              Te0_b = sum(node_list%node(inode)%values(1:n_tor,iv_dir,var_Te)) / dble(n_tor) * element_size_0
+              T0    = Ti0 + Te0
+              T0_b  = Ti0_b + Te0_b
             else
-              T0_bb     = node_list%node(inode)%values(im_eq,iv_dir+3,var_T)    * element_size_3 
-              Ti0_bb = T0_bb / 2.d0
-              Te0_bb = T0_bb / 2.d0
+              T0    = max(sum(node_list%node(inode)%values(1:n_tor,1,var_T)) / dble(n_tor), T_min)
+              T0_b  = sum(node_list%node(inode)%values(1:n_tor,iv_dir,var_T)) / dble(n_tor) * element_size_0
+              Ti0   = 0.5d0 * T0
+              Ti0_b = 0.5d0 * T0_b
+              Te0   = 0.5d0 * T0
+              Te0_b = 0.5d0 * T0_b
+            end if
+            Vpar0   = sum(node_list%node(inode)%values(1:n_tor,1,var_vpar))      / dble(n_tor)
+            Vpar0_b = sum(node_list%node(inode)%values(1:n_tor,iv_dir,var_Vpar)) / dble(n_tor) * element_size_0
+            u0_b    = sum(node_list%node(inode)%values(1:n_tor,iv_dir,var_u))    / dble(n_tor) * element_size_0
+            if (n_order .ge. 5) then
+              if (with_TiTe) then
+                Ti0_bb = sum(node_list%node(inode)%values(1:n_tor,iv_dir+3,var_Ti)) / dble(n_tor) * element_size_3
+                Te0_bb = sum(node_list%node(inode)%values(1:n_tor,iv_dir+3,var_Te)) / dble(n_tor) * element_size_3
+                T0_bb  = Ti0_bb + Te0_bb
+              else
+                T0_bb  = sum(node_list%node(inode)%values(1:n_tor,iv_dir+3,var_T))  / dble(n_tor) * element_size_3
+                Ti0_bb = 0.5d0 * T0_bb
+                Te0_bb = 0.5d0 * T0_bb
+              end if
+              Vpar0_bb = sum(node_list%node(inode)%values(1:n_tor,iv_dir+3,var_Vpar)) / dble(n_tor) * element_size_3
+              u0_bb    = sum(node_list%node(inode)%values(1:n_tor,iv_dir+3,var_u))    / dble(n_tor) * element_size_3
+            end if
+          else
+            im_eq = 1
+            if ( with_TiTe ) then
+              Ti0        = max(node_list%node(inode)%values(im_eq,1,var_Ti), T_min)
+              Ti0_b      = node_list%node(inode)%values(im_eq,iv_dir,var_Ti)    * element_size_0 
+
+              Te0        = max(node_list%node(inode)%values(im_eq,1,var_Te), T_min)
+              Te0_b      = node_list%node(inode)%values(im_eq,iv_dir,var_Te)    * element_size_0
+
+              T0   = Ti0 + Te0
+              T0_b = Ti0_b + Te0_b
+            else
+              T0        = max(node_list%node(inode)%values(im_eq,1,var_T), T_min)
+              T0_b      = node_list%node(inode)%values(im_eq,iv_dir,var_T)    * element_size_0
+
+              Ti0   = T0   / 2.d0
+              Ti0_b = T0_b / 2.d0
+              Te0   = T0   / 2.d0
+              Te0_b = T0_b / 2.d0
+            end if
+
+            Vpar0     = node_list%node(inode)%values(im_eq,1,var_vpar)
+            Vpar0_b   = node_list%node(inode)%values(im_eq,iv_dir,var_Vpar) * element_size_0 
+
+            u0_b      = node_list%node(inode)%values(im_eq,iv_dir,var_u)    * element_size_0 
+
+            if (n_order .ge. 5) then
+              if ( with_TiTe ) then
+                Ti0_bb    = node_list%node(inode)%values(im_eq,iv_dir+3,var_Ti)   * element_size_3 
+                Te0_bb    = node_list%node(inode)%values(im_eq,iv_dir+3,var_Te)   * element_size_3 
+                T0_bb     = Ti0_bb + Te0_bb
+              else
+                T0_bb     = node_list%node(inode)%values(im_eq,iv_dir+3,var_T)    * element_size_3 
+                Ti0_bb = T0_bb / 2.d0
+                Te0_bb = T0_bb / 2.d0
+              endif
+              Vpar0_bb  = node_list%node(inode)%values(im_eq,iv_dir+3,var_Vpar) * element_size_3 
+              u0_bb     = node_list%node(inode)%values(im_eq,iv_dir+3,var_u)    * element_size_3 
             endif
-            Vpar0_bb  = node_list%node(inode)%values(im_eq,iv_dir+3,var_Vpar) * element_size_3 
-            u0_bb     = node_list%node(inode)%values(im_eq,iv_dir+3,var_u)    * element_size_3 
-          endif
+          end if
 
           ! --- Mach1 BC's and derivatives
           cs0      =   sqrt(gamma*(Ti0+Te0))

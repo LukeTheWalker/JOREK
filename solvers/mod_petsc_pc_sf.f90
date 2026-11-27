@@ -224,7 +224,7 @@ contains
   !! rebuild. The operators' patterns are fixed by the first build; later
   !! builds refill their values, so MUMPS and the GMG keep their setups.
   subroutine sf_build(A_full, comm, my_id)
-    use phys_module, only: physics_pc_sf_rtol, use_pfafem
+    use phys_module, only: physics_pc_sf_rtol, use_pfafem, xpoint
     use mod_petsc_pc_harm, only: pc_ntor
     Mat, intent(in)     :: A_full
     integer, intent(in) :: comm, my_id
@@ -291,7 +291,7 @@ contains
     if (with_tite) call block_scale(slv_T, o_T)
 
     call PetscLogEventBegin(pcev_fact_pj, ierr)
-    if (use_pfafem) then
+    if (use_pfafem .and. .not. xpoint) then
       call sf_solver_setup(slv_pj, o_pj%mat, bk_pj, "pair_psi", comm_s, my_id, rtol, gmg_inst=2, nfields=2, &
                            smoother=SF_GMG_SMOOTHER_ZEBRA_RINGS, maxits=SF_GMG_MAXITS, &
                            pre0=2, post0=2, nsmooth_c=SF_PJ_NSC, &
@@ -312,7 +312,7 @@ contains
     call PetscLogEventEnd(pcev_fact_w, ierr)
 
     call PetscLogEventBegin(pcev_fact_rhot, ierr)
-    if (use_pfafem) then
+    if (use_pfafem .and. .not. xpoint) then
       call sf_solver_setup(slv_rho, o_rho%mat, bk_rho, "rho", comm_s, my_id, rtol, gmg_inst=3, nfields=1, &
                            smoother=SF_GMG_SMOOTHER_RINGS, maxits=SF_GMG_MAXITS, &
                            axis_rings=SF_GMG_AXIS_RINGS_PAIRS)
@@ -331,7 +331,7 @@ contains
     endif
     ! v0's B_77 is mass-dominated (rho's setup); b0's W_vv diffuses along B (T's)
     if (with_v .and. vstage == SF_VPAR_V0) then
-      if (use_pfafem) then
+      if (use_pfafem .and. .not. xpoint) then
         call sf_solver_setup(slv_v, o_v%mat, bk_v, "v_par", comm_s, my_id, rtol, gmg_inst=5, nfields=1, &
                              smoother=SF_GMG_SMOOTHER_RINGS, maxits=SF_GMG_MAXITS, &
                              axis_rings=SF_GMG_AXIS_RINGS_PAIRS)

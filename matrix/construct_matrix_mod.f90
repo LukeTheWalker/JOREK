@@ -131,6 +131,15 @@ subroutine construct_matrix(mhd_sim, local_elms, n_local_elms, a_mat, rhs_vec, h
   if (use_pfafem .and. (.not. harmonic_matrix)) then
     call construct_pfafem_elements(my_id, a_mat, rhs_local, my_ind_min, my_ind_max, &
                                    xpoint2, xcase2, R_axis, Z_axis, psi_axis, psi_bnd, R_xpoint, Z_xpoint)
+    ! Reduce disjoint element RHS across ranks and keep only owned rows so boundary_conditions
+    ! overwrites owned BC entries cleanly without residual non-owner contributions.
+    call MPI_AllReduce(MPI_IN_PLACE, rhs_local, a_mat%ng, MPI_DOUBLE_PRECISION, MPI_SUM, a_mat%comm, mpi_ierr)
+    if (my_ind_max < my_ind_min) then
+      rhs_local(1 : a_mat%ng) = 0.d0
+    else
+      if (my_ind_min > 1) rhs_local(1 : (my_ind_min - 1) * a_mat%block_size) = 0.d0
+      if (my_ind_max * a_mat%block_size < a_mat%ng) rhs_local(my_ind_max * a_mat%block_size + 1 : a_mat%ng) = 0.d0
+    end if
   else
   ! --- Start the OMP parallel region
     !$omp parallel default(none) &
@@ -1108,7 +1117,7 @@ end function is_elim_bnd_dof
 
 subroutine construct_pfafem_elements(my_id, a_mat, rhs_local, my_ind_min, my_ind_max, &
                                      xpoint2, xcase2, R_axis, Z_axis, psi_axis, psi_bnd, R_xpoint, Z_xpoint)
-  use phys_module, only: eliminate_boundary_dofs, refinement
+  use phys_module, only: eliminate_boundary_dofs, refinement, bc_natural_open
   use mod_parameters, only: n_tor, n_var, n_degrees
   use data_structure, only: type_SP_MATRIX
   use nodes_elements, only: node_list, element_list, aux_node_list
@@ -1119,6 +1128,9 @@ subroutine construct_pfafem_elements(my_id, a_mat, rhs_local, my_ind_min, my_ind
   use mod_elt_matrix, only: element_matrix_pfafem
 #elif (JOREK_MODEL == 183) || (JOREK_MODEL == 600)
   use mod_elt_matrix_fft, only: element_matrix_pfafem
+#endif
+#if JOREK_MODEL == 600
+  use mod_boundary_matrix_open, only: boundary_matrix_open_pfafem
 #endif
   implicit none
 
@@ -1260,6 +1272,12 @@ subroutine construct_pfafem_elements(my_id, a_mat, rhs_local, my_ind_min, my_ind
         call element_matrix_pfafem(node_list, element_list, ielm, xpoint2, xcase2, &
                                    R_axis, Z_axis, psi_axis, psi_bnd, R_xpoint, Z_xpoint, &
                                    ELM_sp(:, :, :, :, 1:n_sp), RHS_u(:, :, 1:n_u), omp_tid, aux_node_list)
+#if JOREK_MODEL == 600
+        if (bc_natural_open .and. pfafem_cache(ielm)%has_bnd) then
+          call boundary_matrix_open_pfafem(node_list, element_list, ielm, &
+                                           ELM_sp(:, :, :, :, 1:n_sp), RHS_u(:, :, 1:n_u))
+        end if
+#endif
 
         if (eliminate_boundary_dofs) then
           elm_diagonal_average = 0.d0
@@ -1588,7 +1606,7 @@ subroutine construct_pfafem_elements_petsc_direct(my_id, a_mat, rhs_local, my_in
                                                   xpoint2, xcase2, R_axis, Z_axis, psi_axis, psi_bnd, R_xpoint, Z_xpoint)
   use iso_c_binding, only: c_ptr, c_int, c_intptr_t, c_double, c_f_pointer
   use mpi_mod
-  use phys_module, only: eliminate_boundary_dofs, refinement
+  use phys_module, only: eliminate_boundary_dofs, refinement, bc_natural_open
   use mod_parameters, only: n_tor, n_var, n_degrees
   use data_structure, only: type_SP_MATRIX
   use nodes_elements, only: node_list, element_list, aux_node_list
@@ -1599,6 +1617,9 @@ subroutine construct_pfafem_elements_petsc_direct(my_id, a_mat, rhs_local, my_in
   use mod_elt_matrix, only: element_matrix_pfafem
 #elif (JOREK_MODEL == 183) || (JOREK_MODEL == 600)
   use mod_elt_matrix_fft, only: element_matrix_pfafem
+#endif
+#if JOREK_MODEL == 600
+  use mod_boundary_matrix_open, only: boundary_matrix_open_pfafem
 #endif
   implicit none
 
@@ -1765,6 +1786,12 @@ subroutine construct_pfafem_elements_petsc_direct(my_id, a_mat, rhs_local, my_in
         call element_matrix_pfafem(node_list, element_list, ielm, xpoint2, xcase2, &
                                    R_axis, Z_axis, psi_axis, psi_bnd, R_xpoint, Z_xpoint, &
                                    el_buf(k_el)%sp, RHS_u(:, :, 1:n_u), omp_tid, aux_node_list)
+#if JOREK_MODEL == 600
+        if (bc_natural_open .and. pfafem_cache(ielm)%has_bnd) then
+          call boundary_matrix_open_pfafem(node_list, element_list, ielm, &
+                                           el_buf(k_el)%sp, RHS_u(:, :, 1:n_u))
+        end if
+#endif
 
         if (eliminate_boundary_dofs) then
           elm_diagonal_average = 0.d0

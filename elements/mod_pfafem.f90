@@ -52,6 +52,13 @@ module mod_pfafem
     real*8,  allocatable :: t_tr(:,:,:,:,:)
     real*8,  allocatable :: F_tr(:,:,:,:,:,:)         ! (1:4, lb, ms, mt, iq, iep): [F11, F12, F21, F22]
     real*8,  allocatable :: G_tr(:,:,:,:,:,:)         ! (1:6, lb, ms, mt, iq, iep): [GR_RR,RZ,ZZ, GZ_RR,RZ,ZZ]
+    ! Exterior boundary-edge footprints: dims (lb=1..4, ms=1..n_gauss, iside=1..4, iq=1..ng_tor, iep=1..ep_dim)
+    logical :: has_bnd = .false.
+    integer, allocatable :: e_bnd(:,:,:,:,:)
+    integer, allocatable :: u_bnd(:,:,:,:,:,:)
+    real*8,  allocatable :: s_bnd(:,:,:,:,:)
+    real*8,  allocatable :: t_bnd(:,:,:,:,:)
+    real*8,  allocatable :: F_bnd(:,:,:,:,:,:)
   end type type_pfafem_elem_cache
 
   ! --- Public module state ---
@@ -142,6 +149,8 @@ module mod_pfafem
   public :: pfafem_init_eval_only
   public :: pfafem_build_cache
   public :: pfafem_eval_qp_basis
+  public :: pfafem_eval_bnd_basis_1st
+  public :: get_elem_bnd_side_st
   public :: pfafem_eval_point_basis_val
   public :: pfafem_eval_point_jet
   public :: pfafem_trace_point_1st
@@ -872,7 +881,7 @@ contains
   !=============================================================================
   subroutine eval_jorek_fl_at_elem(node_list, element_list, ie, s, t, R, Z, phi, &
                                    use_current_pfafem, fl_out, ok)
-    use phys_module, only: F0
+    use phys_module, only: F0, pfafem_retrace
     use mod_basisfunctions, only: basisfunctions
 #ifdef STELLARATOR_MODEL
     use mod_chi, only: get_chi
@@ -901,7 +910,11 @@ contains
     if (R <= 1.d-8) return
 
     ! If re-tracing from an active PFAFEM state, gather Psi0 and grad(Psi0) via PFAFEM gather!
+#ifdef STELLARATOR_MODEL
     if (use_current_pfafem .and. pfafem_ready) then
+#else
+    if (use_current_pfafem .and. pfafem_ready .and. pfafem_retrace) then
+#endif
       call gather_psi_grad_pfafem(node_list, element_list, R, Z, phi, ps_R, ps_Z, ps_phi, ok)
       if (.not. ok) return
 #ifdef STELLARATOR_MODEL
@@ -1031,19 +1044,39 @@ contains
     end if
     ps_s = 0.d0; ps_t = 0.d0
     if (pfafem_restart_needs_projection .and. pfafem_restart_src_type == 1) then
-      allocate(hz_f(pfafem_restart_src_ntor))
-      call eval_phys_fourier_hz(pfafem_restart_src_ntor, phi, hz_f)
+      if (pfafem_retrace) then
+        allocate(hz_f(pfafem_restart_src_ntor))
+        call eval_phys_fourier_hz(pfafem_restart_src_ntor, phi, hz_f)
+        do iv = 1, n_vertex_max
+          inode = element_list%element(ie)%vertex(iv)
+          do io = 1, n_degrees
+            sz = element_list%element(ie)%size(iv, io)
+            do in_t = 1, pfafem_restart_src_ntor
+              ps_s = ps_s + pfafem_restart_values(in_t, io, var_Psi, inode) * sz * Hs_l(iv, io) * hz_f(in_t)
+              ps_t = ps_t + pfafem_restart_values(in_t, io, var_Psi, inode) * sz * Ht_l(iv, io) * hz_f(in_t)
+            end do
+          end do
+        end do
+        deallocate(hz_f)
+      else
+        do iv = 1, n_vertex_max
+          inode = element_list%element(ie)%vertex(iv)
+          do io = 1, n_degrees
+            sz = element_list%element(ie)%size(iv, io)
+            ps_s = ps_s + pfafem_restart_values(1, io, var_Psi, inode) * sz * Hs_l(iv, io)
+            ps_t = ps_t + pfafem_restart_values(1, io, var_Psi, inode) * sz * Ht_l(iv, io)
+          end do
+        end do
+      end if
+    else if (use_current_pfafem) then
       do iv = 1, n_vertex_max
         inode = element_list%element(ie)%vertex(iv)
         do io = 1, n_degrees
-          sz = element_list%element(ie)%size(iv, io)
-          do in_t = 1, pfafem_restart_src_ntor
-            ps_s = ps_s + pfafem_restart_values(in_t, io, var_Psi, inode) * sz * Hs_l(iv, io) * hz_f(in_t)
-            ps_t = ps_t + pfafem_restart_values(in_t, io, var_Psi, inode) * sz * Ht_l(iv, io) * hz_f(in_t)
-          end do
+          sz = element_list%element(ie)%size(iv, io) / dble(n_tor)
+          ps_s = ps_s + sum(node_list%node(inode)%values(1:n_tor, io, var_Psi)) * sz * Hs_l(iv, io)
+          ps_t = ps_t + sum(node_list%node(inode)%values(1:n_tor, io, var_Psi)) * sz * Ht_l(iv, io)
         end do
       end do
-      deallocate(hz_f)
     else
       ! At initial equilibrium setup (not restart), slot 1 holds the axisymmetric equilibrium psi
       do iv = 1, n_vertex_max
@@ -1402,7 +1435,7 @@ contains
   !! over [R_min, R_max] x [Z_min, Z_max] (x [0, Phi_per) when 3D).
   !=============================================================================
   subroutine pfafem_fit_bfield_spline(my_id, node_list, element_list, use_current_pfafem)
-    use phys_module, only: pfafem_spline_nr, pfafem_spline_nz, bloating_factor
+    use phys_module, only: pfafem_spline_nr, pfafem_spline_nz, bloating_factor, xpoint, pfafem_retrace
 #if defined(STELLARATOR_MODEL) && defined(USE_DOMM)
     use mod_chi, only: get_chi_domm
 #endif
@@ -1424,7 +1457,7 @@ contains
 
     nr = max(16, pfafem_spline_nr)
     nz = max(16, pfafem_spline_nz)
-    if (bloating_factor > 1.001d0 .or. n_coord_tor > 1) then
+    if (bloating_factor > 1.001d0 .or. n_coord_tor > 1 .or. xpoint) then
       nr = max(160, nr)
       nz = max(160, nz)
     end if
@@ -1434,25 +1467,27 @@ contains
     pfafem_is_axisym_bfield = .false.
 #else
     pfafem_is_axisym_bfield = .true.
-    if (pfafem_restart_needs_projection .and. pfafem_restart_src_type == 1) then
-      if (pfafem_restart_src_ntor > 1) then
-        if (maxval(abs(pfafem_restart_values(2:pfafem_restart_src_ntor, :, var_Psi, :))) > 1.d-13) then
+    if (pfafem_retrace) then
+      if (pfafem_restart_needs_projection .and. pfafem_restart_src_type == 1) then
+        if (pfafem_restart_src_ntor > 1) then
+          if (maxval(abs(pfafem_restart_values(2:pfafem_restart_src_ntor, :, var_Psi, :))) > 1.d-13) then
+            pfafem_is_axisym_bfield = .false.
+          end if
+        end if
+      else if (use_current_pfafem .and. pfafem_ready) then
+        ! Check whether nodal B-spline coefficients of Psi vary across toroidal slots 1..n_tor
+        non_axisym_norm = 0.d0
+        base_norm = 0.d0
+        do i = 1, node_list%n_nodes
+          base_norm = max(base_norm, maxval(abs(node_list%node(i)%values(:, 1, var_Psi))))
+          do k = 2, n_tor
+            non_axisym_norm = max(non_axisym_norm, &
+              maxval(abs(node_list%node(i)%values(k, :, var_Psi) - node_list%node(i)%values(1, :, var_Psi))))
+          end do
+        end do
+        if (non_axisym_norm > 1.d-11 * max(1.d0, base_norm)) then
           pfafem_is_axisym_bfield = .false.
         end if
-      end if
-    else if (use_current_pfafem .and. pfafem_ready) then
-      ! Check whether nodal B-spline coefficients of Psi vary across toroidal slots 1..n_tor
-      non_axisym_norm = 0.d0
-      base_norm = 0.d0
-      do i = 1, node_list%n_nodes
-        base_norm = max(base_norm, maxval(abs(node_list%node(i)%values(:, 1, var_Psi))))
-        do k = 2, n_tor
-          non_axisym_norm = max(non_axisym_norm, &
-            maxval(abs(node_list%node(i)%values(k, :, var_Psi) - node_list%node(i)%values(1, :, var_Psi))))
-        end do
-      end do
-      if (non_axisym_norm > 1.d-11 * max(1.d0, base_norm)) then
-        pfafem_is_axisym_bfield = .false.
       end if
     end if
 #endif
@@ -1551,6 +1586,13 @@ contains
       end do
       !$omp end parallel do
 
+#ifndef STELLARATOR_MODEL
+      ! Smoothly taper (f_R, f_Z) -> (0, 0) along constant-psi0 flux surfaces across a thin C^3
+      ! collar adjacent to open divertor target boundaries (bnd = 1, 4, 5, 9, 11, 15, 19) so all
+      ! footprints remain strictly interior and target Dirichlet / Bohm Mach-1 BCs hold for all phi.
+      call apply_open_target_grid_collar(node_list, element_list, nr, nz, nphi, Rmin, Zmin, hR, hZ, raw_fl, known)
+#endif
+
       ! Smoothly extend any remaining exterior box-corner grid nodes (tokamak vacuum)
       ! by nearest-known seed + 40 harmonic relaxation sweeps so there is zero Gibbs jump across dOmega.
       call fill_and_smooth_exterior(nr, nz, nphi, raw_fl, known)
@@ -1623,6 +1665,152 @@ contains
     end if
     pfafem_bgrid_valid = .true.
   end subroutine pfafem_fit_bfield_spline
+
+#ifndef STELLARATOR_MODEL
+  !=============================================================================
+  !> Smoothly taper (f_R, f_Z) -> (0, 0) along constant-psi0 flux surfaces across
+  !! a thin C^3 collar adjacent to open divertor target edges (bnd in {1,4,5,9,11,15,19}).
+  !! Zero-op on closed-flux-surface meshes (where boundary == 2 only).
+  !=============================================================================
+  subroutine apply_open_target_grid_collar(node_list, element_list, nr, nz, nphi, &
+                                           Rmin, Zmin, hR, hZ, raw_fl, known)
+    type(type_node_list),    intent(in)    :: node_list
+    type(type_element_list), intent(in)    :: element_list
+    integer,                 intent(in)    :: nr, nz, nphi
+    real*8,                  intent(in)    :: Rmin, Zmin, hR, hZ
+    real*8,                  intent(inout) :: raw_fl(2, nr, nz, nphi)
+    logical,                 intent(inout) :: known(nr, nz, nphi)
+
+    integer, parameter :: N_SUB = 16
+    integer :: ie, iside, n1, n2, b1, b2, n_edges, n_seg, k, m, i, j, cnt_co
+    real*8  :: u0, u1, s0, t0, s1, t1, R0, Z0, R1, Z1, Rs, Rt, Zs, Zt
+    real*8  :: R, Z, dx, dy, px, py, seg_l2, tau_s, d2, d_min, d_xpt, d_col, u_c, w_c, h_ext
+    real*8  :: Rxp, Zxp, Ri, Zi
+    logical :: o1, o2, has_xpt
+    real*8, allocatable :: seg_r0(:), seg_z0(:), seg_r1(:), seg_z1(:)
+
+    n_edges = 0
+    do ie = 1, element_list%n_elements
+      do iside = 1, 4
+        if (element_list%element(ie)%neighbours(iside) /= 0) cycle
+        n1 = element_list%element(ie)%vertex(iside)
+        n2 = element_list%element(ie)%vertex(mod(iside, 4) + 1)
+        b1 = node_list%node(n1)%boundary
+        b2 = node_list%node(n2)%boundary
+        if (b1 == 0 .or. b2 == 0) cycle
+        o1 = any([1, 4, 5, 9, 11, 15, 19] == b1)
+        o2 = any([1, 4, 5, 9, 11, 15, 19] == b2)
+        if (o1 .or. o2) n_edges = n_edges + 1
+      end do
+    end do
+    if (n_edges == 0) return
+
+    n_seg = N_SUB * n_edges
+    allocate(seg_r0(n_seg), seg_z0(n_seg), seg_r1(n_seg), seg_z1(n_seg))
+    m = 0
+    do ie = 1, element_list%n_elements
+      do iside = 1, 4
+        if (element_list%element(ie)%neighbours(iside) /= 0) cycle
+        n1 = element_list%element(ie)%vertex(iside)
+        n2 = element_list%element(ie)%vertex(mod(iside, 4) + 1)
+        b1 = node_list%node(n1)%boundary
+        b2 = node_list%node(n2)%boundary
+        if (b1 == 0 .or. b2 == 0) cycle
+        o1 = any([1, 4, 5, 9, 11, 15, 19] == b1)
+        o2 = any([1, 4, 5, 9, 11, 15, 19] == b2)
+        if (.not. (o1 .or. o2)) cycle
+        do k = 1, N_SUB
+          u0 = dble(k - 1) / dble(N_SUB)
+          u1 = dble(k)     / dble(N_SUB)
+          select case (iside)
+          case (1); s0 = u0;   t0 = 0.d0; s1 = u1;   t1 = 0.d0
+          case (2); s0 = 1.d0; t0 = u0;   s1 = 1.d0; t1 = u1
+          case (3); s0 = u0;   t0 = 1.d0; s1 = u1;   t1 = 1.d0
+          case (4); s0 = 0.d0; t0 = u0;   s1 = 0.d0; t1 = u1
+          end select
+          call pfafem_eval_elem_geom(node_list, element_list, ie, s0, t0, 0.d0, R0, Z0, Rs, Rt, Zs, Zt)
+          call pfafem_eval_elem_geom(node_list, element_list, ie, s1, t1, 0.d0, R1, Z1, Rs, Rt, Zs, Zt)
+          m = m + 1
+          seg_r0(m) = R0; seg_z0(m) = Z0
+          seg_r1(m) = R1; seg_z1(m) = Z1
+        end do
+      end do
+    end do
+
+    ! Locate 4-fold co-located X-point if present so d_col stays strictly below the X-point
+    has_xpt = .false.
+    Rxp = 0.d0; Zxp = 0.d0
+    do i = 1, node_list%n_nodes
+      if (node_list%node(i)%boundary /= 0 .or. node_list%node(i)%axis_node) cycle
+      Ri = node_list%node(i)%x(1, 1, 1)
+      Zi = node_list%node(i)%x(1, 1, 2)
+      cnt_co = 0
+      do j = 1, node_list%n_nodes
+        if (hypot(node_list%node(j)%x(1, 1, 1) - Ri, node_list%node(j)%x(1, 1, 2) - Zi) < 1.d-8) then
+          cnt_co = cnt_co + 1
+        end if
+      end do
+      if (cnt_co == 4) then
+        has_xpt = .true.
+        Rxp = Ri; Zxp = Zi
+        exit
+      end if
+    end do
+
+    if (has_xpt) then
+      d_xpt = 1.d30
+      do m = 1, n_seg
+        dx = seg_r1(m) - seg_r0(m); dy = seg_z1(m) - seg_z0(m)
+        px = Rxp - seg_r0(m);       py = Zxp - seg_z0(m)
+        seg_l2 = dx * dx + dy * dy
+        tau_s  = 0.d0
+        if (seg_l2 > 1.d-28) tau_s = min(1.d0, max(0.d0, (px * dx + py * dy) / seg_l2))
+        d2    = (px - tau_s * dx)**2 + (py - tau_s * dy)**2
+        d_xpt = min(d_xpt, sqrt(d2))
+      end do
+      d_col = min(0.14d0, max(0.04d0, 0.32d0 * d_xpt))
+    else
+      d_col = 0.12d0
+    end if
+    h_ext = 3.d0 * max(hR, hZ)
+
+    !$omp parallel do schedule(static) &
+    !$omp private(j, i, k, R, Z, m, dx, dy, px, py, seg_l2, tau_s, d2, d_min, u_c, w_c)
+    do j = 1, nz
+      Z = Zmin + dble(j - 1) * hZ
+      do i = 1, nr
+        R = Rmin + dble(i - 1) * hR
+        d_min = 1.d30
+        do m = 1, n_seg
+          dx = seg_r1(m) - seg_r0(m); dy = seg_z1(m) - seg_z0(m)
+          px = R - seg_r0(m);         py = Z - seg_z0(m)
+          seg_l2 = dx * dx + dy * dy
+          tau_s  = 0.d0
+          if (seg_l2 > 1.d-28) tau_s = min(1.d0, max(0.d0, (px * dx + py * dy) / seg_l2))
+          d2 = (px - tau_s * dx)**2 + (py - tau_s * dy)**2
+          if (d2 < d_min) d_min = d2
+        end do
+        d_min = sqrt(d_min)
+
+        if (d_min < d_col) then
+          u_c = d_min / d_col
+          w_c = (u_c**4) * (35.d0 - 84.d0 * u_c + 70.d0 * u_c * u_c - 20.d0 * (u_c**3))
+          do k = 1, nphi
+            if (known(i, j, k)) then
+              raw_fl(:, i, j, k) = w_c * raw_fl(:, i, j, k)
+            else if (d_min < h_ext) then
+              raw_fl(:, i, j, k) = 0.d0
+              known(i, j, k)     = .true.
+            end if
+          end do
+        end if
+      end do
+    end do
+    !$omp end parallel do
+
+    deallocate(seg_r0, seg_z0, seg_r1, seg_z1)
+  end subroutine apply_open_target_grid_collar
+#endif
 
   !=============================================================================
   !> Seed unknown exterior structured-grid nodes from nearest known neighbor
@@ -2463,19 +2651,20 @@ contains
     logical,                 intent(in) :: build_bgrid, use_current_pfafem
 
     integer :: n_cpu, mpi_ierr, nel, ielm, iel_loc, iv, io, inode, ep_dim, ng_t
-    integer :: el_lo, el_hi, n_loc, iep, eP, iq, ms, mt, lb, jb, em, status_inv, n_seams_line
-    real*8  :: s_q, t_q, phi_q, phi_ref, phi_c, R_q, Z_q, Rs, Rt, Zs, Zt, sm, tm, tr12(12)
+    integer :: el_lo, el_hi, n_loc, iep, eP, iq, ms, mt, iside, lb, jb, em, status_inv, n_seams_line
+    real*8  :: s_q, t_q, s_b, t_b, phi_q, phi_ref, phi_c, R_q, Z_q, Rs, Rt, Zs, Zt, sm, tm, tr12(12)
     real*8  :: t_line(pfafem_ng_pol_max), w_line(pfafem_ng_pol_max), dummy_r(1)
     real*8  :: hz_knot(n_coord_tor)
     logical :: tr_ok
     integer :: n_int_cnt, n_ext_cnt, n_clmp_cnt, n_drop_cnt, g_counts(4)
     integer :: n_seam_max, n_seam_sum, n_lines_loc, g_seam_max, g_seam_sum(2)
-    integer :: pts_per_el, i_off, r_off, r, r_lo, r_hi, r_n
+    integer :: pts_per_el, pts_bnd, i_off, r_off, ib_off, rb_off, r, r_lo, r_hi, r_n
     integer, allocatable :: recv_cnt_i(:), disp_i(:), send_i(:), all_i(:)
-    real*8,  allocatable :: send_r(:)
+    integer, allocatable :: recv_cnt_bi(:), disp_bi(:), send_bi(:), all_bi(:)
+    real*8,  allocatable :: send_r(:), send_br(:)
 #ifndef USE_PETSC
-    integer, allocatable :: recv_cnt_r(:), disp_r(:)
-    real*8,  allocatable :: all_r(:)
+    integer, allocatable :: recv_cnt_r(:), disp_r(:), recv_cnt_br(:), disp_br(:)
+    real*8,  allocatable :: all_r(:), all_br(:)
 #endif
 
     call MPI_Comm_size(MPI_COMM_WORLD, n_cpu, mpi_ierr)
@@ -2576,10 +2765,15 @@ contains
     pfafem_w_pol = 0.d0
 
     pts_per_el = 4 * n_gauss * pfafem_ng_pol * ng_t * ep_dim
+    pts_bnd    = 4 * n_gauss * 4 * ng_t * ep_dim
     allocate(send_i(max(1, n_loc * pts_per_el)))
     allocate(send_r(max(1, n_loc * pts_per_el * 12)))
-    send_i = 0
-    send_r = 0.d0
+    allocate(send_bi(max(1, n_loc * pts_bnd)))
+    allocate(send_br(max(1, n_loc * pts_bnd * 6)))
+    send_i  = 0
+    send_r  = 0.d0
+    send_bi = 0
+    send_br = 0.d0
     dummy_r(1) = 0.d0
 
     n_int_cnt   = 0
@@ -2591,9 +2785,9 @@ contains
     n_lines_loc = n_loc * ep_dim * ng_t * n_gauss
 
     !$omp parallel do schedule(dynamic, 4) &
-    !$omp private(ielm, iel_loc, iep, eP, iq, mt, ms, s_q, t_q, phi_q, R_q, Z_q, Rs, Rt, Zs, Zt, &
+    !$omp private(ielm, iel_loc, iep, eP, iq, mt, ms, iside, s_q, t_q, s_b, t_b, phi_q, R_q, Z_q, Rs, Rt, Zs, Zt, &
     !$omp         t_line, w_line, n_seams_line, lb, jb, phi_ref, phi_c, tr12, tr_ok, &
-    !$omp         em, sm, tm, status_inv, i_off, r_off) &
+    !$omp         em, sm, tm, status_inv, i_off, r_off, ib_off, rb_off) &
     !$omp reduction(+:n_int_cnt, n_ext_cnt, n_clmp_cnt, n_drop_cnt, n_seam_sum) &
     !$omp reduction(max:n_seam_max)
     do ielm = el_lo, el_hi
@@ -2657,6 +2851,44 @@ contains
               end do
             end do
           end do
+
+          ! Trace exterior boundary edges for O(1) natural open-boundary assembly & exact sparsity
+          if (elem_is_bnd(ielm)) then
+            do iside = 1, 4
+              if (.not. get_elem_bnd_side_st(node_list, element_list, ielm, iside, xgauss(1), s_b, t_b)) cycle
+              do ms = 1, n_gauss
+                if (.not. get_elem_bnd_side_st(node_list, element_list, ielm, iside, xgauss(ms), s_b, t_b)) cycle
+                call pfafem_eval_elem_geom(node_list, element_list, ielm, s_b, t_b, phi_q, &
+                                           R_q, Z_q, Rs, Rt, Zs, Zt)
+                do lb = 1, 4
+                  ib_off = ((((ielm - el_lo) * ep_dim + (iep - 1)) * ng_t + (iq - 1)) * 4 + (iside - 1)) &
+                           * n_gauss * 4 + (ms - 1) * 4 + lb
+                  rb_off = (ib_off - 1) * 6
+
+                  phi_ref = dble(eP - 2 + lb) * pfafem_dphi
+                  jb      = pfafem_slot(eP, lb, n_tor)
+                  phi_c   = dble(jb - 1) * pfafem_dphi
+
+                  call pfafem_trace_with_hessian(R_q, Z_q, phi_q, phi_ref, pfafem_n_substeps, tr12, tr_ok)
+                  if (.not. tr_ok) cycle
+
+                  call pfafem_invert_point(node_list, element_list, tr12(1), tr12(2), phi_c, &
+                                           pfafem_openbc, em, sm, tm, status_inv)
+                  if (status_inv == 3) then
+                    send_bi(ib_off) = -em
+                    send_br(rb_off + 1) = sm
+                    send_br(rb_off + 2) = tm
+                    send_br(rb_off + 3 : rb_off + 6) = 0.d0
+                  else if (status_inv > 0) then
+                    send_bi(ib_off) = em
+                    send_br(rb_off + 1) = sm
+                    send_br(rb_off + 2) = tm
+                    send_br(rb_off + 3 : rb_off + 6) = tr12(3:6)
+                  end if
+                end do
+              end do
+            end do
+          end if
         end do
       end do
     end do
@@ -2664,49 +2896,61 @@ contains
 
     ! Exchange compact integer footprints across MPI ranks so global_matrix_structure has full sparsity
     allocate(all_i(nel * pts_per_el))
+    allocate(all_bi(nel * pts_bnd))
 #ifndef USE_PETSC
     allocate(all_r(nel * pts_per_el * 12))
+    allocate(all_br(nel * pts_bnd * 6))
 #endif
     if (n_cpu == 1) then
-      all_i = send_i(1 : nel * pts_per_el)
+      all_i  = send_i(1 : nel * pts_per_el)
+      all_bi = send_bi(1 : nel * pts_bnd)
 #ifndef USE_PETSC
-      all_r = send_r(1 : nel * pts_per_el * 12)
+      all_r  = send_r(1 : nel * pts_per_el * 12)
+      all_br = send_br(1 : nel * pts_bnd * 6)
 #endif
       g_counts   = [n_int_cnt, n_ext_cnt, n_clmp_cnt, n_drop_cnt]
       g_seam_max = n_seam_max
       g_seam_sum = [n_seam_sum, n_lines_loc]
     else
-      allocate(recv_cnt_i(n_cpu), disp_i(n_cpu))
+      allocate(recv_cnt_i(n_cpu), disp_i(n_cpu), recv_cnt_bi(n_cpu), disp_bi(n_cpu))
 #ifndef USE_PETSC
-      allocate(recv_cnt_r(n_cpu), disp_r(n_cpu))
+      allocate(recv_cnt_r(n_cpu), disp_r(n_cpu), recv_cnt_br(n_cpu), disp_br(n_cpu))
 #endif
       do r = 0, n_cpu - 1
         r_lo = (r * nel) / n_cpu + 1
         r_hi = ((r + 1) * nel) / n_cpu
         r_n  = max(0, r_hi - r_lo + 1)
-        recv_cnt_i(r + 1) = r_n * pts_per_el
-        disp_i(r + 1)     = (r_lo - 1) * pts_per_el
+        recv_cnt_i(r + 1)  = r_n * pts_per_el
+        disp_i(r + 1)      = (r_lo - 1) * pts_per_el
+        recv_cnt_bi(r + 1) = r_n * pts_bnd
+        disp_bi(r + 1)     = (r_lo - 1) * pts_bnd
 #ifndef USE_PETSC
-        recv_cnt_r(r + 1) = r_n * pts_per_el * 12
-        disp_r(r + 1)     = (r_lo - 1) * pts_per_el * 12
+        recv_cnt_r(r + 1)  = r_n * pts_per_el * 12
+        disp_r(r + 1)      = (r_lo - 1) * pts_per_el * 12
+        recv_cnt_br(r + 1) = r_n * pts_bnd * 6
+        disp_br(r + 1)     = (r_lo - 1) * pts_bnd * 6
 #endif
       end do
       call MPI_Allgatherv(send_i, n_loc * pts_per_el, MPI_INTEGER, &
                           all_i, recv_cnt_i, disp_i, MPI_INTEGER, MPI_COMM_WORLD, mpi_ierr)
+      call MPI_Allgatherv(send_bi, n_loc * pts_bnd, MPI_INTEGER, &
+                          all_bi, recv_cnt_bi, disp_bi, MPI_INTEGER, MPI_COMM_WORLD, mpi_ierr)
 #ifndef USE_PETSC
       call MPI_Allgatherv(send_r, n_loc * pts_per_el * 12, MPI_DOUBLE_PRECISION, &
                           all_r, recv_cnt_r, disp_r, MPI_DOUBLE_PRECISION, MPI_COMM_WORLD, mpi_ierr)
+      call MPI_Allgatherv(send_br, n_loc * pts_bnd * 6, MPI_DOUBLE_PRECISION, &
+                          all_br, recv_cnt_br, disp_br, MPI_DOUBLE_PRECISION, MPI_COMM_WORLD, mpi_ierr)
 #endif
       call MPI_Allreduce([n_int_cnt, n_ext_cnt, n_clmp_cnt, n_drop_cnt], g_counts, 4, &
                          MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
       call MPI_Allreduce(n_seam_max, g_seam_max, 1, MPI_INTEGER, MPI_MAX, MPI_COMM_WORLD, mpi_ierr)
       call MPI_Allreduce([n_seam_sum, n_lines_loc], g_seam_sum, 2, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
-      deallocate(recv_cnt_i, disp_i)
+      deallocate(recv_cnt_i, disp_i, recv_cnt_bi, disp_bi)
 #ifndef USE_PETSC
-      deallocate(recv_cnt_r, disp_r)
+      deallocate(recv_cnt_r, disp_r, recv_cnt_br, disp_br)
 #endif
     end if
-    deallocate(send_i)
+    deallocate(send_i, send_bi)
 
     if (my_id == 0) then
       if (pfafem_ng_pol == n_gauss) then
@@ -2730,29 +2974,36 @@ contains
     !$omp parallel do schedule(dynamic, 8) private(ielm)
     do ielm = 1, nel
       if (ielm >= el_lo .and. ielm <= el_hi) then
-        call populate_elem_cache_entry(element_list, ielm, ep_dim, ng_t, pts_per_el, &
+        call populate_elem_cache_entry(element_list, ielm, ep_dim, ng_t, pts_per_el, pts_bnd, &
                                        all_i((ielm - 1)*pts_per_el + 1 : ielm*pts_per_el), &
                                        send_r((ielm - el_lo)*pts_per_el*12 + 1), &
+                                       all_bi((ielm - 1)*pts_bnd + 1 : ielm*pts_bnd), &
+                                       send_br((ielm - el_lo)*pts_bnd*6 + 1), &
                                        .true., pfafem_cache(ielm))
       else
-        call populate_elem_cache_entry(element_list, ielm, ep_dim, ng_t, pts_per_el, &
+        call populate_elem_cache_entry(element_list, ielm, ep_dim, ng_t, pts_per_el, pts_bnd, &
                                        all_i((ielm - 1)*pts_per_el + 1 : ielm*pts_per_el), &
-                                       dummy_r, .false., pfafem_cache(ielm))
+                                       dummy_r, &
+                                       all_bi((ielm - 1)*pts_bnd + 1 : ielm*pts_bnd), &
+                                       dummy_r, &
+                                       .false., pfafem_cache(ielm))
       end if
     end do
     !$omp end parallel do
-    deallocate(all_i, send_r)
+    deallocate(all_i, all_bi, send_r, send_br)
 #else
-    deallocate(send_r)
+    deallocate(send_r, send_br)
     !$omp parallel do schedule(dynamic, 8) private(ielm)
     do ielm = 1, nel
-      call populate_elem_cache_entry(element_list, ielm, ep_dim, ng_t, pts_per_el, &
+      call populate_elem_cache_entry(element_list, ielm, ep_dim, ng_t, pts_per_el, pts_bnd, &
                                      all_i((ielm - 1)*pts_per_el + 1 : ielm*pts_per_el), &
                                      all_r((ielm - 1)*pts_per_el*12 + 1), &
+                                     all_bi((ielm - 1)*pts_bnd + 1 : ielm*pts_bnd), &
+                                     all_br((ielm - 1)*pts_bnd*6 + 1), &
                                      .true., pfafem_cache(ielm))
     end do
     !$omp end parallel do
-    deallocate(all_i, all_r)
+    deallocate(all_i, all_bi, all_r, all_br)
 #endif
 
 #ifdef STELLARATOR_MODEL
@@ -2817,8 +3068,8 @@ contains
 
     integer :: n_loc, ng_t, ielm, iel_loc, eP, iep, iq, ms, mt, i, j, inode
     integer :: n_raw, raw_u(64), raw_io(64), raw_jb(64), n_grp, g, a0, a, u_g, jb_g
-    integer :: max_iuj_loc, max_iuj_glob, mpi_ierr
-    real*8  :: qp_bytes_loc, qp_bytes_max
+    integer :: max_iuj_loc, max_iuj_glob, n_cpu, mpi_ierr
+    real*8  :: qp_bytes_loc, qp_bytes_max, qp_cap
     real*8  :: phi_q, t_q, w_t, sz, s_norm_q, hz_c(n_coord_tor), hzp_c(n_coord_tor), hzpp_c(n_coord_tor)
     real*8  :: H0_q(4, n_degrees), Hs_q(4, n_degrees), Ht_q(4, n_degrees)
     real*8  :: Hss_q(4, n_degrees), Hst_q(4, n_degrees), Htt_q(4, n_degrees)
@@ -2838,11 +3089,13 @@ contains
     end do
     max_iuj_loc = max(max_iuj_loc, n_tor)
 
+    call MPI_Comm_size(MPI_COMM_WORLD, n_cpu, mpi_ierr)
+    qp_cap = min(3.5d9, 34.d9 / dble(max(1, min(32, n_cpu))))
     qp_bytes_loc = dble(n_gauss * pfafem_ng_pol * ng_t * n_tor) * dble(max(1, n_loc)) * 5386.d0
     call MPI_Allreduce(qp_bytes_loc, qp_bytes_max, 1, MPI_DOUBLE_PRECISION, MPI_MAX, MPI_COMM_WORLD, mpi_ierr)
     call MPI_Allreduce(max_iuj_loc, max_iuj_glob, 1, MPI_INTEGER, MPI_MAX, MPI_COMM_WORLD, mpi_ierr)
 
-    if (qp_bytes_max > 3.5d9 .or. max_iuj_glob > 32000) then
+    if (qp_bytes_max > qp_cap .or. max_iuj_glob > 32000) then
       if (my_id == 0) then
         write(*,'(A,F8.1,A)') ' [PFAFEM] QP basis cache skipped (peak ', qp_bytes_max * 1.d-6, ' MB/rank > cap)'
       end if
@@ -3024,18 +3277,18 @@ contains
   !=============================================================================
   !> Populate one element's cache entry, unique vertex list, and co-occurring pairs.
   !=============================================================================
-  pure subroutine populate_elem_cache_entry(element_list, ielm, ep_dim, ng_t, pts_per_el, &
-                                            el_i, el_r, keep_jets, ce)
+  pure subroutine populate_elem_cache_entry(element_list, ielm, ep_dim, ng_t, pts_per_el, pts_bnd, &
+                                            el_i, el_r, el_bi, el_br, keep_jets, ce)
     type(type_element_list),      intent(in)  :: element_list
-    integer,                      intent(in)  :: ielm, ep_dim, ng_t, pts_per_el
-    integer,                      intent(in)  :: el_i(pts_per_el)
-    real*8,                       intent(in)  :: el_r(*)
+    integer,                      intent(in)  :: ielm, ep_dim, ng_t, pts_per_el, pts_bnd
+    integer,                      intent(in)  :: el_i(pts_per_el), el_bi(pts_bnd)
+    real*8,                       intent(in)  :: el_r(*), el_br(*)
     logical,                      intent(in)  :: keep_jets
     type(type_pfafem_elem_cache), intent(out) :: ce
 
-    integer :: iep, iq, mt, ms, lb, kv, idx, roff, em, inode, u, u1, u2, n_u, n_vp
+    integer :: iep, iq, mt, ms, iside, lb, kv, idx, roff, em, inode, u, u1, u2, n_u, n_vp
     integer :: eP, jb, iuj1, iuj2, n_uj_cnt, n_sp_cnt, qp_iuj(16), n_qp_iuj
-    integer :: tmp_nodes(4 + 4 * pts_per_el)
+    integer :: tmp_nodes(4 + 4 * (pts_per_el + pts_bnd))
     integer :: qp_u(16), n_qp_u, a, b
 
     allocate(ce%e_tr(4, n_gauss, pfafem_ng_pol, ng_t, ep_dim))
@@ -3045,6 +3298,18 @@ contains
       allocate(ce%t_tr(4, n_gauss, pfafem_ng_pol, ng_t, ep_dim))
       allocate(ce%F_tr(4, 4, n_gauss, pfafem_ng_pol, ng_t, ep_dim))
       allocate(ce%G_tr(6, 4, n_gauss, pfafem_ng_pol, ng_t, ep_dim))
+    end if
+
+    ce%has_bnd = any(el_bi /= 0)
+    if (ce%has_bnd) then
+      allocate(ce%e_bnd(4, n_gauss, 4, ng_t, ep_dim))
+      allocate(ce%u_bnd(4, 4, n_gauss, 4, ng_t, ep_dim))
+      ce%u_bnd = 0
+      if (keep_jets) then
+        allocate(ce%s_bnd(4, n_gauss, 4, ng_t, ep_dim))
+        allocate(ce%t_bnd(4, n_gauss, 4, ng_t, ep_dim))
+        allocate(ce%F_bnd(4, 4, n_gauss, 4, ng_t, ep_dim))
+      end if
     end if
 
     ce%u_vert = 0
@@ -3084,6 +3349,36 @@ contains
         end do
       end do
     end do
+
+    if (ce%has_bnd) then
+      idx = 0
+      do iep = 1, ep_dim
+        do iq = 1, ng_t
+          do iside = 1, 4
+            do ms = 1, n_gauss
+              do lb = 1, 4
+                idx  = idx + 1
+                roff = (idx - 1) * 6
+                em   = el_bi(idx)
+                ce%e_bnd(lb, ms, iside, iq, iep) = em
+                if (keep_jets) then
+                  ce%s_bnd(lb, ms, iside, iq, iep)      = el_br(roff + 1)
+                  ce%t_bnd(lb, ms, iside, iq, iep)      = el_br(roff + 2)
+                  ce%F_bnd(1:4, lb, ms, iside, iq, iep) = el_br(roff + 3 : roff + 6)
+                end if
+                if (em /= 0) then
+                  do kv = 1, n_vertex_max
+                    inode = element_list%element(abs(em))%vertex(kv)
+                    call add_unique_int(tmp_nodes, n_u, inode, u)
+                    ce%u_bnd(kv, lb, ms, iside, iq, iep) = u
+                  end do
+                end if
+              end do
+            end do
+          end do
+        end do
+      end do
+    end if
 
     ce%n_unodes = n_u
     allocate(ce%unodes(n_u))
@@ -3127,6 +3422,33 @@ contains
       end do
     end do
 
+    if (ce%has_bnd) then
+      do iep = 1, ep_dim
+        do iq = 1, ng_t
+          do iside = 1, 4
+            do ms = 1, n_gauss
+              n_qp_u = 0
+              do lb = 1, 4
+                if (ce%e_bnd(lb, ms, iside, iq, iep) /= 0) then
+                  do kv = 1, n_vertex_max
+                    n_qp_u = n_qp_u + 1
+                    qp_u(n_qp_u) = ce%u_bnd(kv, lb, ms, iside, iq, iep)
+                  end do
+                end if
+              end do
+              do a = 1, n_qp_u
+                u1 = qp_u(a)
+                do b = 1, n_qp_u
+                  u2 = qp_u(b)
+                  ce%pair_map(u1, u2) = 1
+                end do
+              end do
+            end do
+          end do
+        end do
+      end do
+    end if
+
     n_vp = count(ce%pair_map > 0)
     ce%n_vpairs = n_vp
     allocate(ce%vpairs(2, n_vp))
@@ -3161,6 +3483,21 @@ contains
             end do
           end do
         end do
+        if (ce%has_bnd) then
+          do iside = 1, 4
+            do ms = 1, n_gauss
+              do lb = 1, 4
+                if (ce%e_bnd(lb, ms, iside, iq, iep) /= 0) then
+                  jb = pfafem_slot(eP, lb, n_tor)
+                  do kv = 1, n_vertex_max
+                    u = ce%u_bnd(kv, lb, ms, iside, iq, iep)
+                    ce%uj_map(u, jb) = 1
+                  end do
+                end if
+              end do
+            end do
+          end do
+        end if
       end do
     end do
 
@@ -3211,6 +3548,30 @@ contains
             end do
           end do
         end do
+        if (ce%has_bnd) then
+          do iside = 1, 4
+            do ms = 1, n_gauss
+              n_qp_iuj = 0
+              do lb = 1, 4
+                if (ce%e_bnd(lb, ms, iside, iq, iep) /= 0) then
+                  jb = pfafem_slot(eP, lb, n_tor)
+                  do kv = 1, n_vertex_max
+                    u = ce%u_bnd(kv, lb, ms, iside, iq, iep)
+                    n_qp_iuj = n_qp_iuj + 1
+                    qp_iuj(n_qp_iuj) = ce%uj_map(u, jb)
+                  end do
+                end if
+              end do
+              do a = 1, n_qp_iuj
+                iuj1 = qp_iuj(a)
+                do b = 1, n_qp_iuj
+                  iuj2 = qp_iuj(b)
+                  ce%sp_map(iuj1, iuj2) = 1
+                end do
+              end do
+            end do
+          end do
+        end if
       end do
     end do
 
@@ -3238,6 +3599,7 @@ contains
 
     if (.not. keep_jets) then
       deallocate(ce%e_tr, ce%u_vert)
+      if (ce%has_bnd) deallocate(ce%e_bnd, ce%u_bnd)
     end if
   end subroutine populate_elem_cache_entry
 
@@ -4062,6 +4424,132 @@ contains
   end subroutine pfafem_stage_fourier_from_nodes
 
   !=============================================================================
+  !> Evaluate all active PFAFEM scalar basis functions (at most 64) and their
+  !! exact 1st cylindrical derivatives (R, Z, phi) at pre-traced exterior boundary
+  !! quadrature point (iside, eP, iq, ms) of element ielm in O(1) time.
+  !=============================================================================
+  subroutine pfafem_eval_bnd_basis_1st(node_list, element_list, ielm, iside, eP, iq, ms, &
+                                       R_q, Z_q, phi_q, apply_axis_pmat, &
+                                       n_act, act_u, act_io, act_jb, &
+                                       b_val, b_dR, b_dZ, b_dP)
+    use phys_module, only: treat_axis
+    use mod_basisfunctions, only: basisfunctions
+    type(type_node_list),    intent(in)  :: node_list
+    type(type_element_list), intent(in)  :: element_list
+    integer,                 intent(in)  :: ielm, iside, eP, iq, ms
+    real*8,                  intent(in)  :: R_q, Z_q, phi_q
+    logical,                 intent(in)  :: apply_axis_pmat
+    integer,                 intent(out) :: n_act
+    integer,                 intent(out) :: act_u(64), act_io(64), act_jb(64)
+    real*8,                  intent(out) :: b_val(64), b_dR(64), b_dZ(64), b_dP(64)
+
+    logical :: jet_ok
+    integer :: iep, lb, jb, em_raw, em, kv, io, jo, inode
+    real*8  :: tau, nb(4), dnb(4), ddnb(4), b0, bp, phi_c, sm, tm
+    real*8  :: fl(2), A(4), Hjet(6), dfl_dp(2)
+    real*8  :: H_l(4, n_degrees), Hs_l(4, n_degrees), Ht_l(4, n_degrees)
+    real*8  :: Rr, Zr, Rs, Rt, Zs, Zt, xjac, sz, F11, F12, F21, F22
+    real*8  :: hs, ht, lam, lam_R, lam_Z, L, L_R, L_Z, L_P
+    real*8  :: loc_v(4), loc_R(4), loc_Z(4), loc_P(4), pmat(4, 4)
+
+    n_act = 0
+    if (.not. pfafem_cache(ielm)%has_bnd) return
+
+    call pfafem_fieldline_jet(R_q, Z_q, phi_q, fl, A, Hjet, dfl_dp, jet_ok)
+    if (.not. jet_ok) fl = 0.d0
+
+    tau = pfafem_tau_q(iq)
+    call pfafem_bspline_eval(tau, nb, dnb, ddnb)
+    iep = merge(1, eP + 1, pfafem_cache_axisym)
+
+    do lb = 1, 4
+      em_raw = pfafem_cache(ielm)%e_bnd(lb, ms, iside, iq, iep)
+      if (em_raw == 0) cycle
+      em    = abs(em_raw)
+      jb    = pfafem_slot(eP, lb, n_tor)
+      phi_c = dble(jb - 1) * pfafem_dphi
+
+      b0 = nb(lb)
+      bp = dnb(lb) / pfafem_dphi
+
+      sm = pfafem_cache(ielm)%s_bnd(lb, ms, iside, iq, iep)
+      tm = pfafem_cache(ielm)%t_bnd(lb, ms, iside, iq, iep)
+
+      call basisfunctions(sm, tm, H_l, Hs_l, Ht_l)
+      call pfafem_eval_knot_elem_geom(node_list, element_list, em, jb, sm, tm, phi_c, &
+                                      Rr, Zr, Rs, Rt, Zs, Zt)
+      xjac = Rs * Zt - Rt * Zs
+      if (em_raw > 0 .and. abs(xjac) < 1.d-22) then
+        sm = min(1.d0, sm + 1.d-4)
+        call basisfunctions(sm, tm, H_l, Hs_l, Ht_l)
+        call pfafem_eval_knot_elem_geom(node_list, element_list, em, jb, sm, tm, phi_c, &
+                                        Rr, Zr, Rs, Rt, Zs, Zt)
+        xjac = Rs * Zt - Rt * Zs
+      end if
+
+      if (em_raw > 0 .and. abs(xjac) >= 1.d-22) then
+        F11 = pfafem_cache(ielm)%F_bnd(1, lb, ms, iside, iq, iep)
+        F12 = pfafem_cache(ielm)%F_bnd(2, lb, ms, iside, iq, iep)
+        F21 = pfafem_cache(ielm)%F_bnd(3, lb, ms, iside, iq, iep)
+        F22 = pfafem_cache(ielm)%F_bnd(4, lb, ms, iside, iq, iep)
+      else
+        F11 = 0.d0; F12 = 0.d0; F21 = 0.d0; F22 = 0.d0
+      end if
+
+      do kv = 1, n_vertex_max
+        do io = 1, n_degrees
+          sz  = element_list%element(em)%size(kv, io)
+          lam = H_l(kv, io) * sz
+          if (em_raw < 0 .or. abs(xjac) < 1.d-22) then
+            L   = lam
+            L_R = 0.d0; L_Z = 0.d0; L_P = 0.d0
+          else
+            hs    = Hs_l(kv, io) * sz
+            ht    = Ht_l(kv, io) * sz
+            lam_R = ( Zt * hs - Zs * ht) / xjac
+            lam_Z = (-Rt * hs + Rs * ht) / xjac
+            L     = lam
+            L_R   = F11 * lam_R + F21 * lam_Z
+            L_Z   = F12 * lam_R + F22 * lam_Z
+            L_P   = -(fl(1) * L_R + fl(2) * L_Z)
+          end if
+          loc_v(io) = L * b0
+          loc_R(io) = L_R * b0
+          loc_Z(io) = L_Z * b0
+          loc_P(io) = L_P * b0 + L * bp
+        end do
+
+        inode = element_list%element(em)%vertex(kv)
+        if (apply_axis_pmat .and. treat_axis .and. (kv == 1 .or. kv == 4) &
+            .and. node_list%node(inode)%axis_node) then
+          call pfafem_axis_pmat(node_list, element_list, em, kv, pmat)
+          do jo = 1, n_degrees
+            n_act = n_act + 1
+            act_u(n_act)  = pfafem_cache(ielm)%u_bnd(kv, lb, ms, iside, iq, iep)
+            act_io(n_act) = jo
+            act_jb(n_act) = jb
+            b_val(n_act)  = dot_product(loc_v, pmat(:, jo))
+            b_dR(n_act)   = dot_product(loc_R, pmat(:, jo))
+            b_dZ(n_act)   = dot_product(loc_Z, pmat(:, jo))
+            b_dP(n_act)   = dot_product(loc_P, pmat(:, jo))
+          end do
+        else
+          do jo = 1, n_degrees
+            n_act = n_act + 1
+            act_u(n_act)  = pfafem_cache(ielm)%u_bnd(kv, lb, ms, iside, iq, iep)
+            act_io(n_act) = jo
+            act_jb(n_act) = jb
+            b_val(n_act)  = loc_v(jo)
+            b_dR(n_act)   = loc_R(jo)
+            b_dZ(n_act)   = loc_Z(jo)
+            b_dP(n_act)   = loc_P(jo)
+          end do
+        end if
+      end do
+    end do
+  end subroutine pfafem_eval_bnd_basis_1st
+
+  !=============================================================================
   !> Helper: check whether side iside (1..4) of element ielm is an exterior boundary
   !! edge and map 1D Gauss coordinate u_s in [0,1] to element (s_b, t_b).
   !=============================================================================
@@ -4504,15 +4992,18 @@ contains
     PC  :: pc_m
     PetscErrorCode :: ierr
     PetscInt :: n_glob, n_loc_rows, ind_lo, ind_hi, ind_tot, bs, r_idx, c_idx
-    PetscInt :: r_rows(n_tor), c_cols(n_tor), its_m
+    PetscInt :: r_rows(n_tor), c_cols(n_tor), r2(2), c2(2), two_p, its_m
     PetscScalar, pointer :: p_arr(:)
     PetscReal :: b_nrm, r_nrm
     integer :: n_cpu, mpi_ierr, i, j, in_t, ivar, ielm, iel_loc, eP, iep, iq, ms, mt, iside
     integer :: n_act, a, b, u1, u2, io1, io2, jb1, jb2, ind1, ind2, inode, ivp, n_vp, n_u, n_own
     integer :: act_u(64), act_in(64), act_io(64), act_jb(64), max_its_proj
+    integer :: m_fam(n_tor), m_fsize(n_tor), m1, m2
+    logical :: use_harm_m
     real*8  :: phi_q, t_q, w_t, s_b, t_b, R_q, Z_q, Rs, Rt, Zs, Zt, wvol, wsurf, max_rel_res_proj
     real*8  :: b_v(64), b_R(64), b_Z(64), b_P(64), dmax
     real*8  :: new_dofs(4), old_dofs(4), blk_t(n_tor, n_tor)
+    real*8  :: Q_m(n_tor, n_tor), QT_m(n_tor, n_tor), blk_h(n_tor, n_tor), blk2_t(2, 2)
     real*8, parameter :: alpha_bnd = 50.d0
     integer, allocatable :: d_nnz(:), o_nnz(:)
     PetscInt, allocatable :: d_nnz_aij(:), o_nnz_aij(:)
@@ -4531,11 +5022,32 @@ contains
     ind_lo = (my_id * ind_tot) / n_cpu + 1
     ind_hi = ((my_id + 1) * ind_tot) / n_cpu
     bs         = n_tor
+    two_p      = 2
     n_own      = max(0, int(ind_hi - ind_lo + 1))
     n_loc_rows = n_own * bs
     n_glob     = ind_tot * bs
 
-    ! Exact scalar AIJ preallocation for M_pf (enables direct MUMPS LU solve)
+    use_harm_m = pfafem_cache_axisym .and. (n_coord_tor == 1) .and. (n_tor >= 2)
+    if (use_harm_m) then
+      call pfafem_torfft_matrices(n_tor, Q_m, QT_m)
+      m_fam(1)   = 1
+      m_fsize(1) = 1
+      do k = 1, (n_tor - 1) / 2
+        m_fam(2*k)     = k + 1
+        m_fam(2*k + 1) = k + 1
+        m_fsize(2*k)     = 2
+        m_fsize(2*k + 1) = 2
+      end do
+      if (mod(n_tor, 2) == 0) then
+        m_fam(n_tor)   = n_tor / 2 + 1
+        m_fsize(n_tor) = 1
+      end if
+    else
+      m_fam   = 1
+      m_fsize = n_tor
+    end if
+
+    ! Exact scalar AIJ preallocation for M_pf (decoupled 1x1/2x2 Real-DFT mode families when axisymmetric)
     allocate(d_nnz(max(1, n_own)), o_nnz(max(1, n_own)))
     d_nnz = 1; o_nnz = 0
     if (n_own > 0) then
@@ -4545,8 +5057,8 @@ contains
     d_nnz_aij = 1; o_nnz_aij = 0
     do i = 1, n_own
       do j = 1, int(bs)
-        d_nnz_aij((i - 1) * int(bs) + j) = min(n_loc_rows, int(d_nnz(i) * int(bs), kind=kind(n_loc_rows)))
-        o_nnz_aij((i - 1) * int(bs) + j) = min(n_glob - n_loc_rows, int(o_nnz(i) * int(bs), kind=kind(n_loc_rows)))
+        d_nnz_aij((i - 1) * int(bs) + j) = min(n_loc_rows, int(d_nnz(i) * m_fsize(j), kind=kind(n_loc_rows)))
+        o_nnz_aij((i - 1) * int(bs) + j) = min(n_glob - n_loc_rows, int(o_nnz(i) * m_fsize(j), kind=kind(n_loc_rows)))
       end do
     end do
     deallocate(d_nnz, o_nnz)
@@ -4576,7 +5088,8 @@ contains
     !$omp   private(ielm, iel_loc, n_vp, n_u, el_m, el_rv, el_rd, el_rj, eP, iep, iq, phi_q, t_q, w_t, mt, ms, &
     !$omp           R_q, Z_q, Rs, Rt, Zs, Zt, wvol, n_act, act_u, act_io, act_jb, &
     !$omp           b_v, b_R, b_Z, b_P, a, b, u1, u2, io1, io2, jb1, jb2, inode, ind1, ind2, &
-    !$omp           r_idx, c_idx, ivar, ivp, r_rows, c_cols, blk_t, iside, s_b, t_b, wsurf, act_in, ierr, j)
+    !$omp           r_idx, c_idx, ivar, ivp, r_rows, c_cols, blk_t, blk_h, blk2_t, r2, c2, m1, m2, &
+    !$omp           iside, s_b, t_b, wsurf, act_in, ierr, j)
     do ielm = pfafem_el_lo, pfafem_el_hi
       iel_loc = ielm - pfafem_el_lo + 1
       n_vp = pfafem_cache(ielm)%n_vpairs
@@ -4687,8 +5200,20 @@ contains
                   do b = 1, n_act
                     ind2 = node_list%node(act_in(b))%index(act_io(b))
                     if (ind2 <= 0) cycle
-                    c_idx = (ind2 - 1) * n_tor + act_jb(b)
-                    call MatSetValue(M_pf, r_idx - 1, c_idx - 1, wsurf * b_v(a) * b_v(b), ADD_VALUES, ierr)
+                    if (use_harm_m) then
+                      do m1 = 1, n_tor
+                        r2(1) = (ind1 - 1) * bs + m1 - 1
+                        do m2 = 1, n_tor
+                          if (m_fam(m1) /= m_fam(m2)) cycle
+                          c2(1) = (ind2 - 1) * bs + m2 - 1
+                          call MatSetValue(M_pf, r2(1), c2(1), &
+                            wsurf * b_v(a) * Q_m(act_jb(a), m1) * b_v(b) * Q_m(act_jb(b), m2), ADD_VALUES, ierr)
+                        end do
+                      end do
+                    else
+                      c_idx = (ind2 - 1) * n_tor + act_jb(b)
+                      call MatSetValue(M_pf, r_idx - 1, c_idx - 1, wsurf * b_v(a) * b_v(b), ADD_VALUES, ierr)
+                    end if
                   end do
                 end do
               end do
@@ -4704,18 +5229,40 @@ contains
         do io1 = 1, n_degrees
           ind1 = node_list%node(pfafem_cache(ielm)%unodes(u1))%index(io1)
           if (ind1 <= 0) cycle
-          do j = 1, int(bs)
-            r_rows(j) = (ind1 - 1) * bs + j - 1
-          end do
+          if (.not. use_harm_m) then
+            do j = 1, int(bs)
+              r_rows(j) = (ind1 - 1) * bs + j - 1
+            end do
+          end if
           do io2 = 1, n_degrees
             ind2 = node_list%node(pfafem_cache(ielm)%unodes(u2))%index(io2)
             if (ind2 <= 0) cycle
             if (maxval(abs(el_m(:, :, io1, io2, ivp))) > 0.d0) then
-              do j = 1, int(bs)
-                c_cols(j) = (ind2 - 1) * bs + j - 1
-              end do
-              blk_t = transpose(el_m(:, :, io1, io2, ivp))
-              call MatSetValues(M_pf, bs, r_rows, bs, c_cols, blk_t, ADD_VALUES, ierr)
+              if (use_harm_m) then
+                blk_h = matmul(QT_m, matmul(el_m(:, :, io1, io2, ivp), Q_m))
+                r2(1) = (ind1 - 1) * bs
+                c2(1) = (ind2 - 1) * bs
+                call MatSetValue(M_pf, r2(1), c2(1), blk_h(1, 1), ADD_VALUES, ierr)
+                do m1 = 1, (n_tor - 1) / 2
+                  r2(1) = (ind1 - 1) * bs + 2*m1 - 1
+                  r2(2) = (ind1 - 1) * bs + 2*m1
+                  c2(1) = (ind2 - 1) * bs + 2*m1 - 1
+                  c2(2) = (ind2 - 1) * bs + 2*m1
+                  blk2_t = transpose(blk_h(2*m1:2*m1+1, 2*m1:2*m1+1))
+                  call MatSetValues(M_pf, two_p, r2, two_p, c2, blk2_t, ADD_VALUES, ierr)
+                end do
+                if (mod(n_tor, 2) == 0) then
+                  r2(1) = ind1 * bs - 1
+                  c2(1) = ind2 * bs - 1
+                  call MatSetValue(M_pf, r2(1), c2(1), blk_h(n_tor, n_tor), ADD_VALUES, ierr)
+                end if
+              else
+                do j = 1, int(bs)
+                  c_cols(j) = (ind2 - 1) * bs + j - 1
+                end do
+                blk_t = transpose(el_m(:, :, io1, io2, ivp))
+                call MatSetValues(M_pf, bs, r_rows, bs, c_cols, blk_t, ADD_VALUES, ierr)
+              end if
             end if
           end do
         end do
@@ -4737,6 +5284,16 @@ contains
     end if
     if (do_jsrc) then
       call MPI_Allreduce(MPI_IN_PLACE, rhs_j, size(rhs_j), MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+    end if
+
+    if (use_harm_m) then
+      do i = 1, int(ind_tot)
+        do ivar = 1, n_var
+          rhs_v((i-1)*n_tor+1 : i*n_tor, ivar) = matmul(QT_m, rhs_v((i-1)*n_tor+1 : i*n_tor, ivar))
+          if (do_deltas) rhs_d((i-1)*n_tor+1 : i*n_tor, ivar) = matmul(QT_m, rhs_d((i-1)*n_tor+1 : i*n_tor, ivar))
+        end do
+        if (do_jsrc) rhs_j((i-1)*n_tor+1 : i*n_tor) = matmul(QT_m, rhs_j((i-1)*n_tor+1 : i*n_tor))
+      end do
     end if
 
     ! Regularize dead / penalized axis dof=4 rows on M_pf diagonal
@@ -4766,7 +5323,7 @@ contains
     PetscCallA(MatAssemblyBegin(M_pf, MAT_FINAL_ASSEMBLY, ierr))
     PetscCallA(MatAssemblyEnd(M_pf, MAT_FINAL_ASSEMBLY, ierr))
 
-    ! Set up exact MUMPS LU + FGMRES iterative refinement solver for M_pf (89k scalar rows)
+    ! Exact MUMPS LU + FGMRES iterative refinement (12x smaller decoupled 2D components when use_harm_m)
     PetscCallA(PetscOptionsSetValue(PETSC_NULL_OPTIONS, "-pfafem_proj_mat_mumps_icntl_14", "80", ierr))
     PetscCallA(PetscOptionsSetValue(PETSC_NULL_OPTIONS, "-pfafem_proj_mat_mumps_icntl_20", "0", ierr))
     PetscCallA(PetscOptionsSetValue(PETSC_NULL_OPTIONS, "-pfafem_proj_mat_mumps_icntl_24", "1", ierr))
@@ -4818,6 +5375,11 @@ contains
       end if
       PetscCallA(VecRestoreArrayRead(vec_x, p_arr, ierr))
       call MPI_Allreduce(MPI_IN_PLACE, sol_all, n_glob, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+      if (use_harm_m) then
+        do i = 1, int(ind_tot)
+          sol_all((i-1)*n_tor+1 : i*n_tor) = matmul(Q_m, sol_all((i-1)*n_tor+1 : i*n_tor))
+        end do
+      end if
 
       do i = 1, node_list%n_nodes
         if (node_list%node(i)%constrained) cycle
@@ -4849,8 +5411,9 @@ contains
           p_arr(1:n_loc_rows) = rhs_d((ind_lo - 1)*bs + 1 : ind_hi*bs, ivar)
         end if
         PetscCallA(VecRestoreArray(vec_b, p_arr, ierr))
+        PetscCallA(VecNorm(vec_b, NORM_2, b_nrm, ierr))
         PetscCallA(VecZeroEntries(vec_x, ierr))
-        PetscCallA(KSPSolve(ksp_m, vec_b, vec_x, ierr))
+        if (b_nrm > 0.d0) PetscCallA(KSPSolve(ksp_m, vec_b, vec_x, ierr))
 
         sol_all = 0.d0
         PetscCallA(VecGetArrayRead(vec_x, p_arr, ierr))
@@ -4859,6 +5422,11 @@ contains
         end if
         PetscCallA(VecRestoreArrayRead(vec_x, p_arr, ierr))
         call MPI_Allreduce(MPI_IN_PLACE, sol_all, n_glob, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+        if (use_harm_m) then
+          do i = 1, int(ind_tot)
+            sol_all((i-1)*n_tor+1 : i*n_tor) = matmul(Q_m, sol_all((i-1)*n_tor+1 : i*n_tor))
+          end do
+        end if
 
         do i = 1, node_list%n_nodes
           if (node_list%node(i)%constrained) cycle
@@ -4897,6 +5465,11 @@ contains
       end if
       PetscCallA(VecRestoreArrayRead(vec_x, p_arr, ierr))
       call MPI_Allreduce(MPI_IN_PLACE, sol_all, n_glob, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpi_ierr)
+      if (use_harm_m) then
+        do i = 1, int(ind_tot)
+          sol_all((i-1)*n_tor+1 : i*n_tor) = matmul(Q_m, sol_all((i-1)*n_tor+1 : i*n_tor))
+        end do
+      end if
 
       do i = 1, node_list%n_nodes
         if (node_list%node(i)%constrained) cycle

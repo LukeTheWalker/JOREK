@@ -916,7 +916,7 @@ pfafem_n_gauss_pol = 0
 pfafem_spline_nr   = 96
 pfafem_spline_nz   = 96
 pfafem_openbc      = .true.
-pfafem_retrace     = .true.
+pfafem_retrace     = .false.
 pfafem_values_active = .false.
 
 end subroutine preset_parameters

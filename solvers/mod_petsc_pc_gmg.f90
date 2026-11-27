@@ -1263,17 +1263,13 @@ contains
     call move_alloc(lv, H%lvl)
 
     !--- the switch ring of smoother 8: the first core ring whose median
-    !--- aspect reaches RING_ASPECT (all rings under PFAFEM poloidal coupling)
-    if (use_pfafem) then
-      H%ring_is = 4 * max(1, xl(0)%nring)
-    else
-      H%ring_is = xl(0)%p(XP_CORE)%nb
-      do k = 1, xl(0)%p(XP_CORE)%nb - 1
-        if (median_aspect(k) >= RING_ASPECT) then
-          H%ring_is = k; exit
-        endif
-      enddo
-    endif
+    !--- aspect reaches RING_ASPECT
+    H%ring_is = xl(0)%p(XP_CORE)%nb
+    do k = 1, xl(0)%p(XP_CORE)%nb - 1
+      if (median_aspect(k) >= RING_ASPECT) then
+        H%ring_is = k; exit
+      endif
+    enddo
 
     if (my_id == 0) then
       write(*,'(A,I0,A,I0,A)', advance="no") "[Physics PC]   GMG", cur_inst, " X-point hierarchy: ", H%nlev, &
@@ -2159,14 +2155,14 @@ contains
       end block
     endif
     if (H%axis_k < 0) call fatal("axis_rings must be >= 0 or -2")
+    if (use_pfafem .and. .not. treat_axis) H%axis_k = 0
     if (treat_axis .and. .not. H%xgrid) H%axis_k = max(H%axis_k, 1)
     ! levels >= RICH_FROM smooth with Richardson on the same blocks: no global
     ! reductions there. The mixed pair on X-point, 3D stellarator, or PFAFEM
     ! grids keeps GMRES (its coarse levels can amplify under fixed-weight Richardson)
     rich_lev = RICH_FROM
-    if ((H%xgrid .or. use_pfafem .or. n_coord_tor > 1) .and. &
-        ((H%smoother == GMG_SM_RINGS .and. (H%nfields > 1 .or. use_pfafem)) .or. &
-         (H%smoother == GMG_SM_LINES .and. use_pfafem))) rich_lev = nlev
+    if (use_pfafem .or. ((H%xgrid .or. n_coord_tor > 1) .and. &
+        (H%smoother == GMG_SM_RINGS .and. H%nfields > 1))) rich_lev = nlev
     do g = 0, nlev - 2
       ! created once per hierarchy; a rebuild re-points the operators and
       ! refactors the smoother blocks
@@ -2838,7 +2834,7 @@ contains
           endif
         enddo
 
-        if (all_hyb .and. (.not. B%big_btd) .and. tot4_all > 0_8 .and. tot4_all <= 250000000_8) then
+        if (all_hyb .and. (.not. B%big_btd) .and. tot4_all > 0_8 .and. tot4_all <= 32000000_8) then
           allocate(w_all(tot4_all), eq_bb(n_eq_all), eq_J(n_eq_all), inv_bb(max(1, n_inv_all)), inv_J(max(1, n_inv_all)))
           q = 0; n = 0
           do bb = 1, B%nb
@@ -3423,10 +3419,10 @@ contains
     !! field-line twist reaching J +- 2) remain exact block-tridiagonal chains in btd_ring.
     subroutine supernode_regroup(nsup_, ncap_, pmax_)
       integer, intent(out) :: nsup_, ncap_, pmax_
-      integer :: b_, nn0, pd_raw, pd, cap_div, nn_s, s_, w_base, n_rem, w_s, j0_, q1_, q2_, meth0, nthr_, nbtd_, ns_t, ns_h
+      integer :: b_, nn0, pd_raw, pd, cap_div, bs_node, nn_s, s_, w_base, n_rem, w_s, j0_, q1_, q2_, meth0, nthr_, nbtd_, ns_t, ns_h
       integer, allocatable :: bs_s(:)
       nsup_   = 0; ncap_ = 0; pmax_ = 0
-      cap_div = 8
+      cap_div = 6
       ns_t    = 1
       if (allocated(B%wk)) then
         nthr_ = 1
@@ -3436,8 +3432,9 @@ contains
           if (.not. B%btd(b_)) cycle
           nn0 = B%rg(b_)%nn
           pd  = max(2, max_d(b_))
-          if (B%rg(b_)%meth == RS_HYB .and. B%sz(b_) > 4096 .and. nn0 >= 4) then
-            pd = min(pd, max(2, min(nn0 / 4, max(2, nn0 / cap_div, 2048 / max(1, B%sz(b_) / nn0)))))
+          if (nn0 >= 4) then
+            bs_node = max(1, B%sz(b_) / nn0)
+            pd = min(pd, max(1, min(nn0 / 4, max(2, min(nn0 / cap_div, 1024 / bs_node)))))
           endif
           if (.not. bad(b_) .or. (nn0 / pd >= 4)) nbtd_ = nbtd_ + 1
         enddo
@@ -3449,8 +3446,9 @@ contains
         nn0    = B%rg(b_)%nn
         pd_raw = max(2, max_d(b_))
         pd     = pd_raw
-        if (B%rg(b_)%meth == RS_HYB .and. B%sz(b_) > 4096 .and. nn0 >= 4) then
-          pd = min(pd_raw, max(2, min(nn0 / 4, max(2, nn0 / cap_div, 2048 / max(1, B%sz(b_) / nn0)))))
+        if (nn0 >= 4) then
+          bs_node = max(1, B%sz(b_) / nn0)
+          pd = min(pd_raw, max(1, min(nn0 / 4, max(2, min(nn0 / cap_div, 1024 / bs_node)))))
         endif
         nn_s = nn0 / pd
         if (nn_s < 4) cycle
